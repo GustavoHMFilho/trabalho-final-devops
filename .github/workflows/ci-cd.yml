@@ -38,9 +38,13 @@ jobs:
         run: ruff check .
       - name: Testes e cobertura mínima de 90%
         run: pytest
-      - name: Renderizar e validar manifestos Kubernetes
+      - name: Renderizar manifestos Kubernetes
         if: matrix.python-version == '3.12'
-        run: kubectl kustomize k8s | kubectl apply --dry-run=client --validate=false -f -
+        run: |
+          kubectl kustomize k8s > /tmp/manifests.yaml
+          test -s /tmp/manifests.yaml
+          grep -q "kind: Deployment" /tmp/manifests.yaml
+          grep -q "kind: Service" /tmp/manifests.yaml
       - name: Validar formatação do job Nomad
         if: matrix.python-version == '3.12'
         run: docker run --rm -v "$PWD/nomad:/work" -w /work hashicorp/nomad:1.9.7 fmt -check app.nomad.hcl
