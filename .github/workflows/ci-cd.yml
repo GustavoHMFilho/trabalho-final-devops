@@ -162,11 +162,6 @@ jobs:
             APP_ENV=staging APP_VERSION=sha-${GITHUB_SHA}
           kubectl -n devops-final rollout status deployment/devops-api --timeout=120s
 
-          kubectl -n devops-final port-forward service/devops-api 8080:80 \
-            >port-forward.log 2>&1 &
-          forward_pid=$!
-          trap 'kill "$forward_pid" 2>/dev/null || true' EXIT
-
           fetch_version() {
             local version
             for attempt in {1..30}; do
@@ -182,15 +177,35 @@ jobs:
             return 1
           }
 
-          ready=false
-          for attempt in {1..20}; do
-            if curl --fail --silent http://127.0.0.1:8080/ready; then
-              ready=true
-              break
+          forward_pid=""
+          stop_port_forward() {
+            if [[ -n "$forward_pid" ]]; then
+              kill "$forward_pid" 2>/dev/null || true
+              wait "$forward_pid" 2>/dev/null || true
+              forward_pid=""
             fi
-            sleep 1
-          done
-          test "$ready" = true
+          }
+          start_port_forward() {
+            local ready=false
+            stop_port_forward
+            kubectl -n devops-final port-forward service/devops-api 8080:80 \
+              >>port-forward.log 2>&1 &
+            forward_pid=$!
+            for attempt in {1..20}; do
+              if curl --fail --silent http://127.0.0.1:8080/ready; then
+                ready=true
+                break
+              fi
+              sleep 1
+            done
+            if [[ "$ready" != true ]]; then
+              cat port-forward.log >&2
+              return 1
+            fi
+          }
+          trap stop_port_forward EXIT
+
+          start_port_forward
           candidate_version=$(fetch_version)
           test "$candidate_version" = "sha-${GITHUB_SHA}"
           echo "candidate_version=$candidate_version"
@@ -200,6 +215,7 @@ jobs:
           kubectl -n devops-final rollout undo deployment/devops-api \
             --to-revision="$baseline_revision"
           kubectl -n devops-final rollout status deployment/devops-api --timeout=120s
+          start_port_forward
           rollback_version=$(fetch_version)
           echo "rollback_version=$rollback_version"
           test "$rollback_version" = "baseline-${{ github.run_id }}"
@@ -209,6 +225,7 @@ jobs:
           kubectl -n devops-final set env deployment/devops-api \
             APP_ENV=staging APP_VERSION=sha-${GITHUB_SHA}
           kubectl -n devops-final rollout status deployment/devops-api --timeout=120s
+          start_port_forward
           final_version=$(fetch_version)
           test "$final_version" = "sha-${GITHUB_SHA}"
           echo "staging_final_version=$final_version"
