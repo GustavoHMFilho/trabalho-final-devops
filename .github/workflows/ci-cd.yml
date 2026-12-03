@@ -154,6 +154,10 @@ jobs:
           echo "commit=${GITHUB_SHA}"
           cat artifact-metadata.txt
 
+          baseline_revision=$(kubectl -n devops-final get deployment/devops-api \
+            -o jsonpath='{.metadata.annotations.deployment\.kubernetes\.io/revision}')
+          echo "baseline_revision=$baseline_revision"
+
           kubectl -n devops-final set env deployment/devops-api \
             APP_ENV=staging APP_VERSION=sha-${GITHUB_SHA}
           kubectl -n devops-final rollout status deployment/devops-api --timeout=120s
@@ -193,12 +197,13 @@ jobs:
 
           echo "--- historico antes do rollback ---"
           kubectl -n devops-final rollout history deployment/devops-api
-          kubectl -n devops-final rollout undo deployment/devops-api
+          kubectl -n devops-final rollout undo deployment/devops-api \
+            --to-revision="$baseline_revision"
           kubectl -n devops-final rollout status deployment/devops-api --timeout=120s
           rollback_version=$(fetch_version)
+          echo "rollback_version=$rollback_version"
           test "$rollback_version" = "baseline-${{ github.run_id }}"
           echo "rollback_verified=true"
-          echo "rollback_version=$rollback_version"
 
           # O exercício termina com a versão candidata novamente em staging.
           kubectl -n devops-final set env deployment/devops-api \
