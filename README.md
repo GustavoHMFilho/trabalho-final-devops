@@ -1,5 +1,9 @@
 # Trabalho Final de DevOps - Parte 1
 
+> Entrega do Checkpoint 1: consulte [CHECKPOINT-01.md](CHECKPOINT-01.md) para o fluxo
+> `git push` → build → versionamento → publicação → staging e para a evidência automática
+> de rollback.
+
 Microsserviço HTTP completo, com testes automatizados, imagem Docker, pipeline de CI/CD e definições de deploy para Kubernetes e Nomad.
 
 **Dupla:** Gustavo Henrique Moraes Filho e Veronica Rodrigues da Silva Franca.
@@ -69,7 +73,8 @@ Decisões importantes do `Dockerfile`:
 
 ## Pipeline CI/CD
 
-O workflow [`.github/workflows/ci-cd.yml`](.github/workflows/ci-cd.yml) roda em Pull Requests, pushes na `main` e manualmente.
+O workflow [`.github/workflows/ci-cd.yml`](.github/workflows/ci-cd.yml) roda em Pull Requests,
+pushes na `checkpoint-01` ou `main` e manualmente.
 
 ```text
 test (Python 3.11 e 3.12)
@@ -79,10 +84,11 @@ test (Python 3.11 e 3.12)
 ```
 
 1. **Test:** instala dependências com cache, executa Ruff, testes, cobertura, renderiza os manifestos K8s e verifica a formatação HCL.
-2. **Build:** só começa com os testes verdes, constrói uma imagem `sha-<commit>`, sobe um container e testa `/health`; em pushes na `main`, publica essa imagem no GHCR com tag imutável.
+2. **Build:** só começa com os testes verdes, cria a versão `0.1.<run>-sha.<commit>`, constrói uma imagem `sha-<commit>`, sobe um container e testa `/health`; em pushes, publica essa imagem no GHCR com tag imutável.
 3. **Artefato imutável:** a imagem aprovada é salva e publicada como artifact. O deploy não reconstrói a imagem.
-4. **Deploy:** cria um cluster kind efêmero, carrega o artefato, aplica os manifestos, aguarda o rollout e testa `/ready` pelo Service.
-5. **Nomad:** valida semanticamente o arquivo de job com a CLI oficial.
+4. **Deploy em staging:** cria um cluster kind efêmero no environment `staging`, carrega o artefato, aplica os manifestos, aguarda o rollout e testa `/ready` pelo Service.
+5. **Rollback comprovado:** promove uma revisão candidata, executa `rollout undo`, verifica a versão respondida pela API e publica o log como artifact por 30 dias; depois restaura o candidato.
+6. **Nomad:** valida semanticamente o arquivo de job com a CLI oficial.
 
 Esse desenho segue o princípio **build once, deploy many**: o mesmo arquivo de imagem testado no build é promovido para o deploy.
 
