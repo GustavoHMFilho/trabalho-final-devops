@@ -2,7 +2,7 @@
 
 Microsserviço HTTP completo, com testes automatizados, imagem Docker, pipeline de CI/CD e definições de deploy para Kubernetes e Nomad.
 
-**Dupla:** Gustavo Henrique Moraes Filho e Veronica Rodrigues da Silva Franca.
+**Dupla:** Gustavo Henrique Moraes Filho e Verônica Rodrigues da Silva Franca.
 
 ## Visão geral
 
