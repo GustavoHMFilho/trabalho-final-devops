@@ -162,14 +162,32 @@ jobs:
             >port-forward.log 2>&1 &
           forward_pid=$!
           trap 'kill "$forward_pid" 2>/dev/null || true' EXIT
+
+          fetch_version() {
+            local version
+            for attempt in {1..30}; do
+              if version=$(curl --fail --silent http://127.0.0.1:8080/ | python -c \
+                'import json,sys; print(json.load(sys.stdin)["version"])' 2>/dev/null); then
+                printf '%s\n' "$version"
+                return 0
+              fi
+              sleep 1
+            done
+            echo "API não respondeu com JSON válido" >&2
+            cat port-forward.log >&2
+            return 1
+          }
+
+          ready=false
           for attempt in {1..20}; do
             if curl --fail --silent http://127.0.0.1:8080/ready; then
+              ready=true
               break
             fi
             sleep 1
           done
-          candidate_version=$(curl --fail --silent http://127.0.0.1:8080/ | python -c \
-            'import json,sys; print(json.load(sys.stdin)["version"])')
+          test "$ready" = true
+          candidate_version=$(fetch_version)
           test "$candidate_version" = "sha-${GITHUB_SHA}"
           echo "candidate_version=$candidate_version"
 
@@ -177,8 +195,7 @@ jobs:
           kubectl -n devops-final rollout history deployment/devops-api
           kubectl -n devops-final rollout undo deployment/devops-api
           kubectl -n devops-final rollout status deployment/devops-api --timeout=120s
-          rollback_version=$(curl --fail --silent http://127.0.0.1:8080/ | python -c \
-            'import json,sys; print(json.load(sys.stdin)["version"])')
+          rollback_version=$(fetch_version)
           test "$rollback_version" = "baseline-${{ github.run_id }}"
           echo "rollback_verified=true"
           echo "rollback_version=$rollback_version"
@@ -187,8 +204,7 @@ jobs:
           kubectl -n devops-final set env deployment/devops-api \
             APP_ENV=staging APP_VERSION=sha-${GITHUB_SHA}
           kubectl -n devops-final rollout status deployment/devops-api --timeout=120s
-          final_version=$(curl --fail --silent http://127.0.0.1:8080/ | python -c \
-            'import json,sys; print(json.load(sys.stdin)["version"])')
+          final_version=$(fetch_version)
           test "$final_version" = "sha-${GITHUB_SHA}"
           echo "staging_final_version=$final_version"
       - name: Publicar evidência do rollback
