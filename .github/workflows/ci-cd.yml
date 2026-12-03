@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main]
+    branches: [main, checkpoint-01]
   workflow_dispatch:
 
 permissions:
@@ -61,7 +61,9 @@ jobs:
       - name: Definir tag imutável do registry
         id: image
         shell: bash
-        run: echo "tag=ghcr.io/${GITHUB_REPOSITORY,,}:sha-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "tag=ghcr.io/${GITHUB_REPOSITORY,,}:sha-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "version=0.1.${GITHUB_RUN_NUMBER}-sha.${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
       - name: Construir uma única vez
         uses: docker/build-push-action@v6
         with:
@@ -69,7 +71,7 @@ jobs:
           load: true
           push: false
           tags: devops-final:sha-${{ github.sha }}
-          build-args: APP_VERSION=sha-${{ github.sha }}
+          build-args: APP_VERSION=${{ steps.image.outputs.version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Testar a imagem construída
@@ -82,30 +84,44 @@ jobs:
           docker logs api
           exit 1
       - name: Autenticar no GHCR
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
       - name: Publicar no GHCR com tag imutável
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push'
         run: |
           docker tag devops-final:sha-${{ github.sha }} "${{ steps.image.outputs.tag }}"
           docker push "${{ steps.image.outputs.tag }}"
+      - name: Registrar metadados para promoção
+        shell: bash
+        run: |
+          cat > artifact-metadata.txt <<EOF
+          version=${{ steps.image.outputs.version }}
+          image=${{ steps.image.outputs.tag }}
+          commit=${GITHUB_SHA}
+          run=${GITHUB_RUN_ID}
+          EOF
+          docker image inspect devops-final:sha-${{ github.sha }} \
+            --format 'image_id={{.Id}}' >> artifact-metadata.txt
       - name: Salvar exatamente o artefato testado
         run: docker save devops-final:sha-${{ github.sha }} | gzip > devops-final-image.tar.gz
       - name: Publicar artefato do build
         uses: actions/upload-artifact@v4
         with:
           name: devops-final-image-${{ github.sha }}
-          path: devops-final-image.tar.gz
+          path: |
+            devops-final-image.tar.gz
+            artifact-metadata.txt
           retention-days: 7
 
   deploy-kubernetes:
-    name: Deploy e smoke test no Kubernetes
+    name: Promover para staging e provar rollback
     needs: build
     runs-on: ubuntu-24.04
+    environment: staging
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -126,17 +142,81 @@ jobs:
         run: |
           kubectl apply -k k8s
           kubectl -n devops-final set image deployment/devops-api api=devops-final:sha-${{ github.sha }}
+          kubectl -n devops-final set env deployment/devops-api \
+            APP_ENV=staging APP_VERSION=baseline-${{ github.run_id }}
           kubectl -n devops-final rollout status deployment/devops-api --timeout=120s
-      - name: Smoke test do deploy
+      - name: Promover candidato, testar e demonstrar rollback
+        shell: bash
         run: |
-          kubectl -n devops-final port-forward service/devops-api 8080:80 >port-forward.log 2>&1 &
+          set -Eeuo pipefail
+          exec > >(tee rollback-evidence.log) 2>&1
+
+          echo "commit=${GITHUB_SHA}"
+          cat artifact-metadata.txt
+
+          kubectl -n devops-final set env deployment/devops-api \
+            APP_ENV=staging APP_VERSION=sha-${GITHUB_SHA}
+          kubectl -n devops-final rollout status deployment/devops-api --timeout=120s
+
+          kubectl -n devops-final port-forward service/devops-api 8080:80 \
+            >port-forward.log 2>&1 &
+          forward_pid=$!
+          trap 'kill "$forward_pid" 2>/dev/null || true' EXIT
           for attempt in {1..20}; do
-            curl --fail --silent http://127.0.0.1:8080/ready && exit 0
+            if curl --fail --silent http://127.0.0.1:8080/ready; then
+              break
+            fi
             sleep 1
           done
-          kubectl -n devops-final get all
-          cat port-forward.log
-          exit 1
+          candidate_version=$(curl --fail --silent http://127.0.0.1:8080/ | python -c \
+            'import json,sys; print(json.load(sys.stdin)["version"])')
+          test "$candidate_version" = "sha-${GITHUB_SHA}"
+          echo "candidate_version=$candidate_version"
+
+          echo "--- historico antes do rollback ---"
+          kubectl -n devops-final rollout history deployment/devops-api
+          kubectl -n devops-final rollout undo deployment/devops-api
+          kubectl -n devops-final rollout status deployment/devops-api --timeout=120s
+          rollback_version=$(curl --fail --silent http://127.0.0.1:8080/ | python -c \
+            'import json,sys; print(json.load(sys.stdin)["version"])')
+          test "$rollback_version" = "baseline-${{ github.run_id }}"
+          echo "rollback_verified=true"
+          echo "rollback_version=$rollback_version"
+
+          # O exercício termina com a versão candidata novamente em staging.
+          kubectl -n devops-final set env deployment/devops-api \
+            APP_ENV=staging APP_VERSION=sha-${GITHUB_SHA}
+          kubectl -n devops-final rollout status deployment/devops-api --timeout=120s
+          final_version=$(curl --fail --silent http://127.0.0.1:8080/ | python -c \
+            'import json,sys; print(json.load(sys.stdin)["version"])')
+          test "$final_version" = "sha-${GITHUB_SHA}"
+          echo "staging_final_version=$final_version"
+      - name: Publicar evidência do rollback
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rollback-evidence-${{ github.sha }}
+          path: |
+            rollback-evidence.log
+            port-forward.log
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Resumir promoção
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Staging e rollback"
+            echo
+            echo "- Artefato: \`sha-${GITHUB_SHA}\`"
+            echo "- Ambiente: \`staging\`"
+            if grep -q 'rollback_verified=true' rollback-evidence.log 2>/dev/null; then
+              echo "- Rollback: ✅ demonstrado e verificado"
+            else
+              echo "- Rollback: ❌ evidência não concluída"
+            fi
+            echo "- Log: artifact \`rollback-evidence-${GITHUB_SHA}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   validate-nomad:
     name: Validar o deploy Nomad
